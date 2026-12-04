@@ -356,46 +356,63 @@ bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png
         return false;
     }
 
+    // All decode / encode / payload building happens here, before the
+    // clipboard is opened, and each payload vector is scoped so its memory is
+    // released as soon as the equivalent HGLOBAL exists — holding the pixels
+    // plus three full copies of them (CF_DIBV5, CF_DIB, PNG) at once would
+    // triple the peak footprint for large images.
+
     // BITMAPV5HEADER + pixel rows. The pure layout is in clipboard_format.cpp
     // so it can be unit-tested without WIC. Caller-side responsibility:
     // copy the buffer into an HGLOBAL the OS can own.
-    const std::vector<std::uint8_t> payload = BuildCfDibV5Payload(
-        img.width, img.height, img.pixels.data(), img.pixels.size());
-    if (payload.empty()) {
-        LH_LOG_ERROR("BuildCfDibV5Payload rejected the decoded image");
-        return false;
+    HGLOBAL hglobal = nullptr;
+    {
+        const std::vector<std::uint8_t> payload = BuildCfDibV5Payload(
+            img.width, img.height, img.pixels.data(), img.pixels.size());
+        if (payload.empty()) {
+            LH_LOG_ERROR("BuildCfDibV5Payload rejected the decoded image");
+            return false;
+        }
+        hglobal = CopyToHGlobal(payload.data(), payload.size());
     }
-
-    HGLOBAL hglobal = ::GlobalAlloc(GMEM_MOVEABLE, payload.size());
     if (hglobal == nullptr) {
         LH_LOG_ERROR("GlobalAlloc(CF_DIBV5) failed");
         return false;
     }
-    auto* base = static_cast<std::uint8_t*>(::GlobalLock(hglobal));
-    if (base == nullptr) {
-        ::GlobalFree(hglobal);
-        LH_LOG_ERROR("GlobalLock(CF_DIBV5) failed");
-        return false;
+
+    // CF_DIB companion. Best-effort: an empty payload or a failed copy simply
+    // means that format is skipped.
+    HGLOBAL dib_hglobal = nullptr;
+    {
+        const std::vector<std::uint8_t> payload = BuildCfDibPayload(
+            img.width, img.height, img.pixels.data(), img.pixels.size());
+        if (!payload.empty()) {
+            dib_hglobal = CopyToHGlobal(payload.data(), payload.size());
+        }
     }
-    std::memcpy(base, payload.data(), payload.size());
-    ::GlobalUnlock(hglobal);
 
-    // CF_DIB and "PNG" companions, built before we take the clipboard lock
-    // so the decode / encode work never runs with the clipboard open. Both
-    // are best-effort: a null handle simply means that format is skipped.
-    const std::vector<std::uint8_t> dib_payload = BuildCfDibPayload(
-        img.width, img.height, img.pixels.data(), img.pixels.size());
-    HGLOBAL dib_hglobal = CopyToHGlobal(dib_payload.data(), dib_payload.size());
-
-    std::vector<std::uint8_t> png_bytes;
+    // "PNG" companion, also best-effort: the input bytes are copied verbatim
+    // when they already are a PNG, otherwise the image is re-encoded from the
+    // pixels decoded above (never decoded a second time).
     HGLOBAL png_hglobal = nullptr;
-    if (EnsurePngBytes(png, png_len, png_bytes)) {
-        png_hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+    {
+        if (HasPngSignature(png, png_len)) {
+            png_hglobal = CopyToHGlobal(png, png_len);
+        } else {
+            std::vector<std::uint8_t> png_bytes;
+            if (BgraToPng(img, png_bytes)) {
+                png_hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+            }
+        }
     }
+
+    // Every payload is built; the pixels are dead weight from here on.
+    img.pixels.clear();
+    img.pixels.shrink_to_fit();
 
     // EmptyClipboard + SetClipboardData both require the clipboard to be
     // open; we open it here just before the OS-mutating block so the
-    // expensive WIC decode above does not run with the clipboard locked.
+    // expensive WIC work above does not run with the clipboard locked.
     ClipboardScope scope(owner);
     if (!scope) {
         ::GlobalFree(hglobal);
@@ -410,34 +427,45 @@ bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png
         LH_LOG_WARN("EmptyClipboard failed before image SetClipboardData");
         return false;
     }
+
+    // "PNG" is published first so consumers that stop at the first format they
+    // understand get the lossless original instead of a DIB. It is still
+    // optional: an unregistered format or a failed SetClipboardData only drops
+    // that companion. Either way we no longer own the handle afterwards.
+    const UINT cf_png = GetCfPng();
+    if (png_hglobal != nullptr) {
+        const bool published =
+            cf_png != 0 && ::SetClipboardData(cf_png, png_hglobal) != nullptr;
+        if (!published) {
+            ::GlobalFree(png_hglobal);
+            // cf_png == 0 means registration failed, so no call was attempted.
+            if (cf_png != 0) {
+                LH_LOG_WARN("SetClipboardData(PNG) failed");
+            }
+        }
+        png_hglobal = nullptr;
+    }
+
+    // CF_DIBV5 is required — without it there is nothing worth keeping on the
+    // clipboard, so the remaining companions are freed as well.
     if (::SetClipboardData(CF_DIBV5, hglobal) == nullptr) {
+        const DWORD err = ::GetLastError();
         ::GlobalFree(hglobal);
         if (dib_hglobal != nullptr) ::GlobalFree(dib_hglobal);
-        if (png_hglobal != nullptr) ::GlobalFree(png_hglobal);
         char buf[96];
         std::snprintf(buf, sizeof(buf), "SetClipboardData(CF_DIBV5) failed: lastError=%lu",
-                      ::GetLastError());
+                      err);
         LH_LOG_ERROR(buf);
         return false;
     }
 
-    // CF_DIBV5 is published; the companions are optional extras, so a
+    // CF_DIBV5 is published; the CF_DIB companion is an optional extra, so a
     // failure below is logged but does not fail the write.
     if (dib_hglobal != nullptr) {
         if (::SetClipboardData(CF_DIB, dib_hglobal) == nullptr) {
             ::GlobalFree(dib_hglobal);
             LH_LOG_WARN("SetClipboardData(CF_DIB) failed");
         }
-    }
-    const UINT cf_png = GetCfPng();
-    if (cf_png != 0 && png_hglobal != nullptr) {
-        if (::SetClipboardData(cf_png, png_hglobal) == nullptr) {
-            ::GlobalFree(png_hglobal);
-            LH_LOG_WARN("SetClipboardData(PNG) failed");
-        }
-    } else if (png_hglobal != nullptr) {
-        // Nothing to publish it as — registration failed.
-        ::GlobalFree(png_hglobal);
     }
     return true;
 }
