@@ -173,10 +173,14 @@ LRESULT StaWorker::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // The WM_RENDERALLFORMATS path is only meaningful for
                 // Text + Image now; Files ownership transfer is handled
                 // entirely inside OLE's clipboard glue.
-                const unsigned int fmts[] = { CF_UNICODETEXT, CF_DIBV5, CF_DIB };
+                // The last entry is the registered "PNG" image format; it
+                // is 0 when registration failed, and the loop skips it.
+                const unsigned int fmts[] = {
+                    CF_UNICODETEXT, CF_DIBV5, CF_DIB, GetCfPng() };
                 if (::OpenClipboard(hwnd)) {
                     OsClipboardHeldGuard render_guard;
                     for (unsigned int fmt : fmts) {
+                        if (fmt == 0) continue;
                         if (::IsClipboardFormatAvailable(fmt)) {
                             try { cb(fmt, /*cache_only=*/true); }
                             catch (...) { LH_LOG_ERROR("OnRenderFormat threw in WM_RENDERALLFORMATS"); }

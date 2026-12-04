@@ -308,6 +308,46 @@ bool WriteClipboardText(HWND owner, const std::wstring& text) {
     return true;
 }
 
+namespace {
+
+// Copy `len` bytes into a new GMEM_MOVEABLE HGLOBAL. Returns nullptr on
+// failure or when len == 0. Caller owns the handle until SetClipboardData
+// transfers it to the OS (GlobalFree on any path that never reaches that
+// call).
+HGLOBAL CopyToHGlobal(const std::uint8_t* data, std::size_t len) {
+    if (data == nullptr || len == 0) return nullptr;
+    HGLOBAL hglobal = ::GlobalAlloc(GMEM_MOVEABLE, len);
+    if (hglobal == nullptr) return nullptr;
+    auto* base = static_cast<std::uint8_t*>(::GlobalLock(hglobal));
+    if (base == nullptr) {
+        ::GlobalFree(hglobal);
+        return nullptr;
+    }
+    std::memcpy(base, data, len);
+    ::GlobalUnlock(hglobal);
+    return hglobal;
+}
+
+// Produce PNG bytes for the "PNG" clipboard format from the image bytes the
+// parent sent. If `data` already has the PNG signature the bytes are used
+// unchanged; otherwise they are decoded with PngToBgra (WIC accepts other
+// containers too) and re-encoded with BgraToPng. Returns false if no PNG
+// could be produced.
+bool EnsurePngBytes(const std::uint8_t* data, std::size_t len,
+                    std::vector<std::uint8_t>& out_png) {
+    out_png.clear();
+    if (data == nullptr || len == 0) return false;
+    if (HasPngSignature(data, len)) {
+        out_png.assign(data, data + len);
+        return true;
+    }
+    BgraImage img;
+    if (!PngToBgra(data, len, img)) return false;
+    return BgraToPng(img, out_png);
+}
+
+}  // namespace
+
 bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png_len) {
     // Decode PNG → 32bpp BGRA top-down outside the clipboard lock so any
     // WIC error doesn't strand an empty clipboard.
@@ -340,26 +380,64 @@ bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png
     std::memcpy(base, payload.data(), payload.size());
     ::GlobalUnlock(hglobal);
 
+    // CF_DIB and "PNG" companions, built before we take the clipboard lock
+    // so the decode / encode work never runs with the clipboard open. Both
+    // are best-effort: a null handle simply means that format is skipped.
+    const std::vector<std::uint8_t> dib_payload = BuildCfDibPayload(
+        img.width, img.height, img.pixels.data(), img.pixels.size());
+    HGLOBAL dib_hglobal = CopyToHGlobal(dib_payload.data(), dib_payload.size());
+
+    std::vector<std::uint8_t> png_bytes;
+    HGLOBAL png_hglobal = nullptr;
+    if (EnsurePngBytes(png, png_len, png_bytes)) {
+        png_hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+    }
+
     // EmptyClipboard + SetClipboardData both require the clipboard to be
     // open; we open it here just before the OS-mutating block so the
     // expensive WIC decode above does not run with the clipboard locked.
     ClipboardScope scope(owner);
     if (!scope) {
         ::GlobalFree(hglobal);
+        if (dib_hglobal != nullptr) ::GlobalFree(dib_hglobal);
+        if (png_hglobal != nullptr) ::GlobalFree(png_hglobal);
         return false;
     }
     if (!::EmptyClipboard()) {
         ::GlobalFree(hglobal);
+        if (dib_hglobal != nullptr) ::GlobalFree(dib_hglobal);
+        if (png_hglobal != nullptr) ::GlobalFree(png_hglobal);
         LH_LOG_WARN("EmptyClipboard failed before image SetClipboardData");
         return false;
     }
     if (::SetClipboardData(CF_DIBV5, hglobal) == nullptr) {
         ::GlobalFree(hglobal);
+        if (dib_hglobal != nullptr) ::GlobalFree(dib_hglobal);
+        if (png_hglobal != nullptr) ::GlobalFree(png_hglobal);
         char buf[96];
         std::snprintf(buf, sizeof(buf), "SetClipboardData(CF_DIBV5) failed: lastError=%lu",
                       ::GetLastError());
         LH_LOG_ERROR(buf);
         return false;
+    }
+
+    // CF_DIBV5 is published; the companions are optional extras, so a
+    // failure below is logged but does not fail the write.
+    if (dib_hglobal != nullptr) {
+        if (::SetClipboardData(CF_DIB, dib_hglobal) == nullptr) {
+            ::GlobalFree(dib_hglobal);
+            LH_LOG_WARN("SetClipboardData(CF_DIB) failed");
+        }
+    }
+    const UINT cf_png = GetCfPng();
+    if (cf_png != 0 && png_hglobal != nullptr) {
+        if (::SetClipboardData(cf_png, png_hglobal) == nullptr) {
+            ::GlobalFree(png_hglobal);
+            LH_LOG_WARN("SetClipboardData(PNG) failed");
+        }
+    } else if (png_hglobal != nullptr) {
+        // Nothing to publish it as — registration failed.
+        ::GlobalFree(png_hglobal);
     }
     return true;
 }
@@ -446,9 +524,18 @@ bool AnnounceDelayedFormatsForType(HWND owner, proto::ClipboardContentType type)
         case proto::ClipboardContentType::Text:
             return announce_delayed(CF_UNICODETEXT, "CF_UNICODETEXT");
         case proto::ClipboardContentType::Image: {
+            // "PNG" first: best-effort, only when the format is registered,
+            // for consumers that prefer the original PNG bytes.
+            const UINT cf_png = GetCfPng();
+            if (cf_png != 0) {
+                (void)announce_delayed(cf_png, "PNG");
+            }
             const bool dibv5_ok = announce_delayed(CF_DIBV5, "CF_DIBV5");
-            // Best-effort CF_DIB for older apps; failure here is non-fatal
-            // because CF_DIBV5 already covers modern consumers.
+            // CF_DIB is announced explicitly and rendered with its own
+            // standard BITMAPINFOHEADER layout (bottom-up, BI_RGB) rather
+            // than reusing the V5 bytes — that is what older consumers
+            // such as Chromium can decode. Best-effort: failure here is
+            // non-fatal because CF_DIBV5 already covers modern consumers.
             (void)announce_delayed(CF_DIB, "CF_DIB");
             return dibv5_ok;
         }
@@ -518,21 +605,55 @@ HGLOBAL BuildDibV5HGlobalFromPng(const std::uint8_t* png, std::size_t png_len) {
 }  // namespace
 
 bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::size_t png_len) {
-    HGLOBAL hglobal = BuildDibV5HGlobalFromPng(png, png_len);
-    if (hglobal == nullptr) return false;
-    // CF_DIBV5 is a strict superset of CF_DIB in our top-down 32bpp BGRA
-    // layout (the first sizeof(BITMAPINFOHEADER) bytes of BITMAPV5HEADER
-    // ARE a valid BITMAPINFOHEADER plus the BI_BITFIELDS masks). Apps
-    // that only know CF_DIB will read the prefix happily.
-    if (format != CF_DIB && format != CF_DIBV5) {
-        ::GlobalFree(hglobal);
-        return false;
+    // Each advertised format gets its own payload layout: "PNG" serves the
+    // original PNG bytes, CF_DIBV5 the BITMAPV5HEADER variant, and CF_DIB
+    // the standard BITMAPINFOHEADER (bottom-up, BI_RGB) variant that older
+    // consumers can decode.
+    const UINT cf_png = GetCfPng();
+    if (cf_png != 0 && format == cf_png) {
+        std::vector<std::uint8_t> png_bytes;
+        if (!EnsurePngBytes(png, png_len, png_bytes)) return false;
+        HGLOBAL hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+        if (hglobal == nullptr) return false;
+        if (::SetClipboardData(format, hglobal) == nullptr) {
+            ::GlobalFree(hglobal);
+            return false;
+        }
+        return true;
     }
-    if (::SetClipboardData(format, hglobal) == nullptr) {
-        ::GlobalFree(hglobal);
-        return false;
+    if (format == CF_DIBV5) {
+        HGLOBAL hglobal = BuildDibV5HGlobalFromPng(png, png_len);
+        if (hglobal == nullptr) return false;
+        if (::SetClipboardData(format, hglobal) == nullptr) {
+            ::GlobalFree(hglobal);
+            return false;
+        }
+        return true;
     }
-    return true;
+    if (format == CF_DIB) {
+        BgraImage img;
+        if (!PngToBgra(png, png_len, img)) return false;
+        const std::vector<std::uint8_t> payload = BuildCfDibPayload(
+            img.width, img.height, img.pixels.data(), img.pixels.size());
+        if (payload.empty()) return false;
+        HGLOBAL hglobal = CopyToHGlobal(payload.data(), payload.size());
+        if (hglobal == nullptr) return false;
+        if (::SetClipboardData(format, hglobal) == nullptr) {
+            ::GlobalFree(hglobal);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Registered clipboard format "PNG" — the original PNG bytes, for
+// consumers that prefer them over a DIB. Cached after the first
+// registration so every caller sees the same atom; 0 when registration
+// failed.
+UINT GetCfPng() {
+    static UINT cf = ::RegisterClipboardFormatW(L"PNG");
+    return cf;
 }
 
 // ─── Virtual files via CFSTR_FILEDESCRIPTORW (Phase 4c) ──────────────────
