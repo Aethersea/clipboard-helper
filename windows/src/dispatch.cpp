@@ -952,7 +952,8 @@ void Dispatcher::OnRenderFormat(unsigned int format, bool cache_only) {
     ClipboardContentType requested = ClipboardContentType::Unspecified;
     if (format == CF_UNICODETEXT) {
         requested = ClipboardContentType::Text;
-    } else if (format == CF_DIBV5 || format == CF_DIB) {
+    } else if (format == CF_DIBV5 || format == CF_DIB ||
+               (GetCfPng() != 0 && format == GetCfPng())) {
         requested = ClipboardContentType::Image;
     } else {
         char buf[96];
