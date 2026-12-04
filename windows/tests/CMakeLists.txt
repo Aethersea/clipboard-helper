@@ -15,6 +15,7 @@ add_executable(clipboard_helper_tests
     log_test.cpp
     dispatch_codec_test.cpp
     clipboard_ops_unit_test.cpp
+    cf_dib_test.cpp
     wic_image_test.cpp
     virtual_file_provider_test.cpp
     work_queue_test.cpp
@@ -75,6 +76,7 @@ add_test(NAME clipboard_helper_tests
 add_executable(clipboard_helper_paste_roundtrip_test
     main.cpp
     paste_roundtrip_test.cpp
+    image_clipboard_integration_test.cpp
     ${CMAKE_SOURCE_DIR}/src/virtual_file_provider.cpp
     ${CMAKE_SOURCE_DIR}/src/clipboard_format.cpp
     ${CMAKE_SOURCE_DIR}/src/clipboard_ops.cpp
