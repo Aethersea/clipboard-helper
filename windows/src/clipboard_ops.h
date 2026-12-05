@@ -61,9 +61,11 @@ bool WriteClipboardText(HWND owner, const std::wstring& text);
 
 // Write a PNG-encoded image to the clipboard. The PNG bytes are decoded
 // via WIC and re-wrapped as CF_DIBV5 because Win32 native clipboard apps
-// generally consume DIB, not PNG. Phase 3b only writes CF_DIBV5; later
-// phases may additionally publish a CF_PNG registered format for apps
-// that prefer the original PNG bytes.
+// generally consume DIB, not PNG. The same decoded pixels are also
+// published as CF_DIB (standard BITMAPINFOHEADER layout) and the original
+// PNG bytes as the registered "PNG" format, so consumers that cannot
+// decode CF_DIBV5 or prefer PNG are served too. CF_DIBV5 remains the
+// primary slot — its failure still fails the whole write.
 bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png_len);
 
 // Write a list of absolute file paths to the clipboard as CF_HDROP.
@@ -101,6 +103,34 @@ std::vector<std::uint8_t> BuildCfDibV5Payload(int width, int height,
                                               const std::uint8_t* bgra_pixels,
                                               std::size_t pixel_bytes_len);
 
+// Build the in-memory CF_DIB payload: BITMAPINFOHEADER (40 bytes) followed
+// by 32bpp BGRA pixel rows stored BOTTOM-UP. Pure: no GlobalAlloc / no
+// SetClipboardData / no WIC.
+//
+// Input pixels are 32bpp BGRA, TOP-DOWN, stride width * 4, no padding —
+// the same buffer BuildCfDibV5Payload takes. Unlike the V5 payload there
+// are no colour masks and no colour table: the header is a plain
+// BI_RGB / 32bpp BITMAPINFOHEADER with a POSITIVE biHeight (bottom-up),
+// which is what consumers like Chromium expect from CF_DIB.
+//
+// Validation is identical to BuildCfDibV5Payload; returns an empty vector
+// when any of the following hold (the caller treats empty as failure):
+//   * width <= 0 or height <= 0
+//   * width or height exceeds kMaxImageDimension
+//   * bgra_pixels is null when pixel_bytes_len > 0
+//   * pixel_bytes_len does not match width * 4 * height
+//
+// On success the returned buffer is exactly
+// sizeof(BITMAPINFOHEADER) + width * 4 * height bytes.
+std::vector<std::uint8_t> BuildCfDibPayload(int width, int height,
+                                            const std::uint8_t* bgra_pixels,
+                                            std::size_t pixel_bytes_len);
+
+// True when `data` starts with the 8-byte PNG signature
+// (0x89 'P' 'N' 'G' 0x0D 0x0A 0x1A 0x0A). False for a null buffer or
+// a length shorter than the signature.
+bool HasPngSignature(const std::uint8_t* data, std::size_t len);
+
 // Upper bound on the number of FILEDESCRIPTORW entries we'll pack into
 // a CFSTR_FILEDESCRIPTORW announcement. ~100k * 592 bytes = ~60 MiB,
 // enough headroom for any realistic copy and a clear ceiling against
@@ -134,20 +164,28 @@ std::vector<std::uint8_t> BuildFileGroupDescriptorPayload(
 // the clipboard (the OS already has it open).
 //
 // For Text: announces CF_UNICODETEXT.
-// For Image: announces CF_DIBV5 + CF_DIB (both, so apps that only ask for
-//            the older format work too — the WM_RENDERFORMAT handler
-//            materializes the same DIB for both).
+// For Image: announces "PNG", CF_DIBV5 and CF_DIB (each is announced so
+//            apps that only ask for one of them work too — the
+//            WM_RENDERFORMAT handler materializes a distinct payload
+//            layout for each).
 bool AnnounceDelayedFormatsForType(HWND owner, proto::ClipboardContentType type);
 
 // RenderTextDuringWmRenderFormat writes CF_UNICODETEXT to the clipboard
 // WITHOUT opening it. Call ONLY from inside a WM_RENDERFORMAT handler.
 bool RenderTextDuringWmRenderFormat(const std::wstring& text);
 
-// RenderImageDuringWmRenderFormat writes CF_DIBV5 (or CF_DIB, depending
-// on the requested format) WITHOUT opening the clipboard. Call ONLY from
-// inside a WM_RENDERFORMAT handler. `format` is the Win32 clipboard
-// format code that the OS asked us to render (CF_DIB or CF_DIBV5).
+// RenderImageDuringWmRenderFormat writes the requested image format to
+// the clipboard WITHOUT opening it. Call ONLY from inside a
+// WM_RENDERFORMAT handler. `format` is the Win32 clipboard format code
+// that the OS asked us to render and may be CF_DIB, CF_DIBV5 or the
+// registered "PNG" format (GetCfPng()); each gets its own payload layout
+// (standard BITMAPINFOHEADER DIB, BITMAPV5HEADER DIB, original PNG bytes
+// respectively).
 bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::size_t png_len);
+
+// Registered clipboard format "PNG" (RegisterClipboardFormatW(L"PNG")).
+// Returns 0 if registration failed.
+UINT GetCfPng();
 
 // ─── Virtual files via CFSTR_FILEDESCRIPTORW (Phase 4c) ──────────────────
 //

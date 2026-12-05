@@ -153,6 +153,60 @@ std::vector<std::uint8_t> BuildCfDibV5Payload(int width, int height,
     return buf;
 }
 
+std::vector<std::uint8_t> BuildCfDibPayload(int width, int height,
+                                            const std::uint8_t* bgra_pixels,
+                                            std::size_t pixel_bytes_len) {
+    if (width <= 0 || height <= 0) {
+        return {};
+    }
+    if (width > kMaxImageDimension || height > kMaxImageDimension) {
+        return {};
+    }
+    // width is capped at kMaxImageDimension (16384) so width*4 fits in
+    // size_t with room to spare on 32-bit and infinitely on 64-bit.
+    const std::size_t stride       = static_cast<std::size_t>(width) * 4;
+    const std::size_t expected_len = stride * static_cast<std::size_t>(height);
+    if (pixel_bytes_len != expected_len) {
+        return {};
+    }
+    if (bgra_pixels == nullptr && expected_len > 0) {
+        return {};
+    }
+
+    const std::size_t total = sizeof(BITMAPINFOHEADER) + expected_len;
+    std::vector<std::uint8_t> buf(total, 0);
+
+    auto* hdr = reinterpret_cast<BITMAPINFOHEADER*>(buf.data());
+    hdr->biSize        = sizeof(BITMAPINFOHEADER);
+    hdr->biWidth       = width;
+    hdr->biHeight      = height;  // bottom-up
+    hdr->biPlanes      = 1;
+    hdr->biBitCount    = 32;
+    hdr->biCompression = BI_RGB;
+    hdr->biSizeImage   = static_cast<DWORD>(expected_len);
+
+    // Input rows are top-down; CF_DIB rows are bottom-up, so output row
+    // r (counted from the start of the pixel area) is input row
+    // height - 1 - r. Bytes inside a row are copied unchanged (B, G, R, A).
+    for (int r = 0; r < height; ++r) {
+        const std::uint8_t* src_row =
+            bgra_pixels + static_cast<std::size_t>(height - 1 - r) * stride;
+        std::uint8_t* dst_row =
+            buf.data() + sizeof(BITMAPINFOHEADER) + static_cast<std::size_t>(r) * stride;
+        std::memcpy(dst_row, src_row, stride);
+    }
+    return buf;
+}
+
+bool HasPngSignature(const std::uint8_t* data, std::size_t len) {
+    static const std::uint8_t kSignature[8] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (data == nullptr || len < sizeof(kSignature)) {
+        return false;
+    }
+    return std::memcmp(data, kSignature, sizeof(kSignature)) == 0;
+}
+
 std::vector<std::uint8_t> BuildCfHdropPayload(const std::vector<std::wstring>& paths) {
     if (paths.empty()) {
         return {};
